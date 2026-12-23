@@ -83,6 +83,7 @@ type Controller struct {
 	clusterDefaultIPv4PodCIDR string
 	defaultGNPName            string
 	isIPv6OnlyCluster         bool
+	hasIPv6ClusterCIDR        bool
 	verifiedPodRanges         sync.Map
 }
 
@@ -211,6 +212,8 @@ func NewGKENetworkParamSetController(
 	for _, clusterCIDR := range clusterCIDRs {
 		if netutils.IsIPv4CIDR(clusterCIDR) {
 			c.clusterDefaultIPv4PodCIDR = clusterCIDR.String()
+		} else if netutils.IsIPv6CIDR(clusterCIDR) {
+			c.hasIPv6ClusterCIDR = true
 		}
 	}
 
@@ -551,7 +554,14 @@ func (c *Controller) syncNetworkWithGNP(ctx context.Context, network *networkv1.
 	networkCrossValidation := crossValidateNetworkAndGnp(newNetwork, params, c.isIPv6OnlyCluster, c.defaultGNPName, subnet)
 	meta.SetStatusCondition(&newNetwork.Status.Conditions, networkCrossValidation.toCondition())
 
-	if !reflect.DeepEqual(newNetwork.Status.Conditions, network.Status.Conditions) {
+	if networkCrossValidation.IsValid {
+		newNetwork.Status.PodCIDRs = c.extractNetworkPodCIDRs(newNetwork, params, subnet)
+	} else {
+		newNetwork.Status.PodCIDRs = nil
+	}
+
+	if !reflect.DeepEqual(newNetwork.Status.Conditions, network.Status.Conditions) ||
+		!reflect.DeepEqual(newNetwork.Status.PodCIDRs, network.Status.PodCIDRs) {
 		_, err := c.networkClientset.NetworkingV1().Networks().UpdateStatus(ctx, newNetwork, metav1.UpdateOptions{})
 		if err != nil {
 			return err
@@ -643,6 +653,53 @@ func extractRelevantCidrs(subnet *compute.Subnetwork, paramset *networkv1.GKENet
 	}
 
 	return cidrs
+}
+
+// extractNetworkPodCIDRs returns the pod CIDRs to publish on Network.Status.PodCIDRs.
+// GKENetworkParamSet.Status.PodCIDRs remains IPv4-only for legacy consumers, while
+// Network.Status.PodCIDRs includes IPv4 and/or the subnet's IPv6 prefix according to
+// cluster CIDRs (for the default network, whose CRD defaults spec.stackType to ipv4)
+// or Network.Spec.StackType (for secondary networks).
+func (c *Controller) extractNetworkPodCIDRs(network *networkv1.Network, params *networkv1.GKENetworkParamSet, subnet *compute.Subnetwork) []string {
+	includeIPv4 := true
+	includeIPv6 := false
+	if params.Name == c.defaultGNPName {
+		includeIPv4 = !c.isIPv6OnlyCluster
+		includeIPv6 = c.hasIPv6ClusterCIDR
+	} else {
+		switch network.Spec.StackType {
+		case networkv1.IPv6StackType:
+			includeIPv4 = false
+			includeIPv6 = true
+		case networkv1.DualStackType:
+			includeIPv4 = true
+			includeIPv6 = true
+		}
+	}
+
+	var cidrs []string
+	if includeIPv4 && params.Status.PodCIDRs != nil {
+		cidrs = append(cidrs, params.Status.PodCIDRs.CIDRBlocks...)
+	}
+	if includeIPv6 {
+		if v6 := extractIPv6Prefix(subnet); v6 != "" {
+			cidrs = append(cidrs, v6)
+		}
+	}
+	return cidrs
+}
+
+func extractIPv6Prefix(subnet *compute.Subnetwork) string {
+	if subnet == nil {
+		return ""
+	}
+	if subnet.InternalIpv6Prefix != "" {
+		return subnet.InternalIpv6Prefix
+	}
+	if subnet.ExternalIpv6Prefix != "" {
+		return subnet.ExternalIpv6Prefix
+	}
+	return subnet.Ipv6CidrRange
 }
 
 func paramSetIncludesRange(params *networkv1.GKENetworkParamSet, secondaryRangeName string) bool {

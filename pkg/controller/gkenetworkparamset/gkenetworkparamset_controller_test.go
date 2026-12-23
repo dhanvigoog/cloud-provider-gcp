@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,7 +78,13 @@ func setupGKENetworkParamSetControllerWithCustomDefaultGNPAndNodeClient(ctx cont
 	fakeInformerFactory := informers.NewSharedInformerFactory(nodeClient, 0*time.Second)
 	fakeNodeInformer := fakeInformerFactory.Core().V1().Nodes()
 
-	_, ipnet, _ := net.ParseCIDR(clusterCIDR)
+	var clusterCIDRs []*net.IPNet
+	for _, raw := range strings.Split(clusterCIDR, ",") {
+		_, ipnet, _ := net.ParseCIDR(strings.TrimSpace(raw))
+		if ipnet != nil {
+			clusterCIDRs = append(clusterCIDRs, ipnet)
+		}
+	}
 
 	controller := NewGKENetworkParamSetController(
 		fakeNodeInformer,
@@ -86,7 +93,7 @@ func setupGKENetworkParamSetControllerWithCustomDefaultGNPAndNodeClient(ctx cont
 		nwInformer,
 		fakeGCE,
 		nwInfFactory,
-		[]*net.IPNet{ipnet},
+		clusterCIDRs,
 		customDefaultGNPName,
 	)
 	controller.nodeInformerSynced = func() bool { return true }
@@ -2517,5 +2524,342 @@ func TestRemoveTenantParamSetFinalizers(t *testing.T) {
 	}
 	if !slices.Contains(remainingGNP.Finalizers, GNPFinalizer) {
 		t.Errorf("expected tenant-2 GNP to retain finalizer, got %v", remainingGNP.Finalizers)
+	}
+}
+
+func TestSyncNetworkWithGNP_PodCIDRs(t *testing.T) {
+	const (
+		secPodRangeName = "sec-pod-range"
+		secPodIPv4CIDR  = "10.200.0.0/16"
+		secPodIPv6CIDR  = "2600:1900:4000:fd2::/64"
+		secExtIPv6CIDR  = "2600:1900:4000:fd3::/64"
+		secLegIPv6CIDR  = "2600:1900:4000:fd4::/64"
+	)
+
+	testCases := []struct {
+		name            string
+		clusterCIDR     string
+		subnet          *compute.Subnetwork
+		paramSet        *networkv1.GKENetworkParamSet
+		network         *networkv1.Network
+		wantParamsReady metav1.ConditionStatus
+		wantGNPPodCIDRs []string
+		wantNetPodCIDRs []string
+	}{
+		{
+			name:        "default network on IPv4-only cluster in dual-stack subnet gets IPv4 only",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               defaultTestSubnetworkName,
+				StackType:          "IPV4_IPV6",
+				InternalIpv6Prefix: defaultPodIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: defaultPodRange, IpCidrRange: defaultPodCIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           defaultTestNetworkName,
+					VPCSubnet:     defaultTestSubnetworkName,
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{defaultPodRange}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: networkv1.DefaultPodNetworkName},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{defaultPodCIDR},
+			wantNetPodCIDRs: []string{defaultPodCIDR},
+		},
+		{
+			name:        "default network on dual-stack cluster gets IPv4 and IPv6 while GNP stays IPv4-only",
+			clusterCIDR: defaultPodCIDR + "," + defaultPodIPv6CIDR,
+			subnet: &compute.Subnetwork{
+				Name:               defaultTestSubnetworkName,
+				StackType:          "IPV4_IPV6",
+				InternalIpv6Prefix: defaultPodIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: defaultPodRange, IpCidrRange: defaultPodCIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           defaultTestNetworkName,
+					VPCSubnet:     defaultTestSubnetworkName,
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{defaultPodRange}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.NetworkSpec{
+					Type: networkv1.L3NetworkType,
+					// Mirrors addon-manager default Network CR where CRD defaults stackType to ipv4.
+					StackType:     networkv1.IPv4StackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: networkv1.DefaultPodNetworkName},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{defaultPodCIDR},
+			wantNetPodCIDRs: []string{defaultPodCIDR, defaultPodIPv6CIDR},
+		},
+		{
+			name:        "default network on IPv6-only cluster gets IPv6 only while GNP stays nil",
+			clusterCIDR: defaultPodIPv6CIDR,
+			subnet: &compute.Subnetwork{
+				Name:               defaultTestSubnetworkName,
+				StackType:          "IPV6_ONLY",
+				InternalIpv6Prefix: defaultPodIPv6CIDR,
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:       defaultTestNetworkName,
+					VPCSubnet: defaultTestSubnetworkName,
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: networkv1.DefaultPodNetworkName},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: networkv1.DefaultPodNetworkName},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: nil,
+			wantNetPodCIDRs: []string{defaultPodIPv6CIDR},
+		},
+		{
+			name:        "secondary ipv4 network on dual-stack subnet gets IPv4 only",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               "sec-dual",
+				StackType:          "IPV4_IPV6",
+				InternalIpv6Prefix: secPodIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: secPodRangeName, IpCidrRange: secPodIPv4CIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           nonDefaultTestNetworkName,
+					VPCSubnet:     "sec-dual",
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{secPodRangeName}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					StackType:     networkv1.IPv4StackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{secPodIPv4CIDR},
+			wantNetPodCIDRs: []string{secPodIPv4CIDR},
+		},
+		{
+			name:        "secondary empty stackType defaults to IPv4 only on dual-stack subnet",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               "sec-dual",
+				StackType:          "IPV4_IPV6",
+				InternalIpv6Prefix: secPodIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: secPodRangeName, IpCidrRange: secPodIPv4CIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           nonDefaultTestNetworkName,
+					VPCSubnet:     "sec-dual",
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{secPodRangeName}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{secPodIPv4CIDR},
+			wantNetPodCIDRs: []string{secPodIPv4CIDR},
+		},
+		{
+			name:        "secondary ipv6 network on dual-stack subnet excludes IPv4",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               "sec-dual",
+				StackType:          "IPV4_IPV6",
+				ExternalIpv6Prefix: secExtIPv6CIDR,
+				Ipv6CidrRange:      secLegIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: secPodRangeName, IpCidrRange: secPodIPv4CIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           nonDefaultTestNetworkName,
+					VPCSubnet:     "sec-dual",
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{secPodRangeName}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					StackType:     networkv1.IPv6StackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{secPodIPv4CIDR},
+			wantNetPodCIDRs: []string{secExtIPv6CIDR},
+		},
+		{
+			name:        "secondary dual-stack network gets IPv4 and IPv6 while GNP stays IPv4-only",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:          "sec-dual",
+				StackType:     "IPV4_IPV6",
+				Ipv6CidrRange: secLegIPv6CIDR,
+				SecondaryIpRanges: []*compute.SubnetworkSecondaryRange{
+					{RangeName: secPodRangeName, IpCidrRange: secPodIPv4CIDR},
+				},
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:           nonDefaultTestNetworkName,
+					VPCSubnet:     "sec-dual",
+					PodIPv4Ranges: &networkv1.SecondaryRanges{RangeNames: []string{secPodRangeName}},
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					StackType:     networkv1.DualStackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: []string{secPodIPv4CIDR},
+			wantNetPodCIDRs: []string{secPodIPv4CIDR, secLegIPv6CIDR},
+		},
+		{
+			name:        "secondary ipv6 L3 network on IPV6_ONLY subnet gets IPv6 only",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               "sec-v6",
+				StackType:          "IPV6_ONLY",
+				InternalIpv6Prefix: secPodIPv6CIDR,
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:       nonDefaultTestNetworkName,
+					VPCSubnet: "sec-v6",
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.L3NetworkType,
+					StackType:     networkv1.IPv6StackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+			},
+			wantParamsReady: metav1.ConditionTrue,
+			wantGNPPodCIDRs: nil,
+			wantNetPodCIDRs: []string{secPodIPv6CIDR},
+		},
+		{
+			name:        "invalid cross-validation clears stale Network.Status.PodCIDRs",
+			clusterCIDR: defaultPodCIDR,
+			subnet: &compute.Subnetwork{
+				Name:               "sec-v6",
+				StackType:          "IPV6_ONLY",
+				InternalIpv6Prefix: secPodIPv6CIDR,
+			},
+			paramSet: &networkv1.GKENetworkParamSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-gnp"},
+				Spec: networkv1.GKENetworkParamSetSpec{
+					VPC:       nonDefaultTestNetworkName,
+					VPCSubnet: "sec-v6",
+				},
+			},
+			network: &networkv1.Network{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec-net"},
+				Spec: networkv1.NetworkSpec{
+					Type:          networkv1.DeviceNetworkType,
+					StackType:     networkv1.IPv6StackType,
+					ParametersRef: &networkv1.NetworkParametersReference{Group: networkv1.GroupName, Kind: "GKENetworkParamSet", Name: "sec-gnp"},
+				},
+				Status: networkv1.NetworkStatus{
+					PodCIDRs: []string{secPodIPv6CIDR},
+				},
+			},
+			wantParamsReady: metav1.ConditionFalse,
+			wantGNPPodCIDRs: nil,
+			wantNetPodCIDRs: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+
+			testVals := setupGKENetworkParamSetController(ctx, tc.clusterCIDR)
+			subnetKey := meta.RegionalKey(tc.subnet.Name, testVals.clusterValues.Region)
+			if err := testVals.cloud.Compute().Subnetworks().Insert(ctx, subnetKey, tc.subnet); err != nil {
+				t.Fatalf("failed to insert subnetwork: %v", err)
+			}
+
+			testVals.runGKENetworkParamSetController(ctx)
+
+			if _, err := testVals.networkClient.NetworkingV1().Networks().Create(ctx, tc.network, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create Network: %v", err)
+			}
+			if _, err := testVals.networkClient.NetworkingV1().GKENetworkParamSets().Create(ctx, tc.paramSet, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create GNP: %v", err)
+			}
+
+			g.Eventually(func() (bool, error) {
+				nw, err := testVals.networkClient.NetworkingV1().Networks().Get(ctx, tc.network.Name, metav1.GetOptions{})
+				if err != nil {
+					return false, err
+				}
+				cond := condmeta.FindStatusCondition(nw.Status.Conditions, string(networkv1.NetworkConditionStatusParamsReady))
+				if cond == nil || cond.Status != tc.wantParamsReady {
+					return false, nil
+				}
+				if diff := cmp.Diff(tc.wantNetPodCIDRs, nw.Status.PodCIDRs); diff != "" {
+					return false, nil
+				}
+				gnp, err := testVals.networkClient.NetworkingV1().GKENetworkParamSets().Get(ctx, tc.paramSet.Name, metav1.GetOptions{})
+				if err != nil {
+					return false, err
+				}
+				var gotGNPCIDRs []string
+				if gnp.Status.PodCIDRs != nil {
+					gotGNPCIDRs = gnp.Status.PodCIDRs.CIDRBlocks
+				}
+				return cmp.Equal(tc.wantGNPPodCIDRs, gotGNPCIDRs), nil
+			}).Should(gomega.BeTrue(), "expected Network.Status.PodCIDRs=%v and GNP.Status.PodCIDRs=%v (ParamsReady=%s)", tc.wantNetPodCIDRs, tc.wantGNPPodCIDRs, tc.wantParamsReady)
+		})
 	}
 }
